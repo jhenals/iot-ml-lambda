@@ -15,6 +15,8 @@ INFLUXDB_MEASUREMENT = os.environ.get('INFLUXDB_MEASUREMENT')
 
 client = None
 write_api = None
+cloudwatch = boto3.client("cloudwatch")
+
 
 def get_write_api():
     global client, write_api
@@ -23,143 +25,312 @@ def get_write_api():
         write_api = client.write_api(write_options=SYNCHRONOUS)
     return write_api
 
+def safe_float(value, default=0.0):
+    try:
+        if value is None:
+            return default
+        return float(value)
+    except Exception:
+        return default
+
+def safe_str(value, default=""):
+    if value is None:
+        return default
+    return str(value)
+
+def normalize_noise_condition(value):
+    """
+    Handles:
+    "62"
+    ["Noticeable / Still Comfortable"]
+    None
+    """
+    if isinstance(value, list):
+        return safe_str(value[0]) if value else ""
+    return safe_str(value)
+
+def flatten_ditto_payload(event):
+    """
+    Converts Ditto-style telemetry payload into the old flat structure.
+
+    Input:
+    {
+      "thingId": "smartpark:GSP-EG5120-02",
+      "attributes": {...},
+      "features": {
+        "sensors": {
+          "properties": {...},
+          "desiredProperties": {...}
+        },
+        "motion": {
+          "properties": {...}
+        },
+        "gateway": {
+          "properties": {...}
+        }
+      }
+    }
+
+    Output:
+    {
+      "thingId": "...",
+      "device_id": "...",
+      "temperature": ...,
+      "sampling_rate_s": ...,
+      ...
+    }
+    """
+
+    # If AWS IoT Rule or another service wraps the MQTT payload as a string
+    if isinstance(event, str):
+        event = json.loads(event)
+
+    # If the event comes from API Gateway style body
+    if isinstance(event, dict) and isinstance(event.get("body"), str):
+        try:
+            event = json.loads(event["body"])
+        except Exception:
+            pass
+
+    # If the event is already flat, keep compatibility
+    if "features" not in event:
+        return event
+
+    attributes = event.get("attributes", {}) or {}
+    features = event.get("features", {}) or {}
+
+    sensors = features.get("sensors", {}) or {}
+    motion = features.get("motion", {}) or {}
+    gateway = features.get("gateway", {}) or {}
+
+    sensor_properties = sensors.get("properties", {}) or {}
+    desired_properties = sensors.get("desiredProperties", {}) or {}
+    motion_properties = motion.get("properties", {}) or {}
+    gateway_properties = gateway.get("properties", {}) or {}
+
+    flat = {}
+
+    # Thing identity
+    flat["thingId"] = event.get("thingId", "")
+    flat["device_id"] = attributes.get("device_id", "")
+
+    # Attributes / static data
+    flat["latitude"] = attributes.get("latitude")
+    flat["longitude"] = attributes.get("longitude")
+    flat["GPS_status"] = attributes.get("GPS_status", "")
+
+    # Environmental sensors
+    flat.update(sensor_properties)
+
+    # Desired/applied control values
+    # In your current payload, sampling_rate_s is here.
+    flat["sampling_rate_s"] = desired_properties.get(
+        "sampling_rate_s",
+        sensor_properties.get("sampling_rate_s", 0)
+    )
+    flat["alert_active"] = desired_properties.get("alert_active", False)
+    flat["alert_threshold_temp"] = desired_properties.get("alert_threshold_temp", 0)
+
+    # Motion
+    flat.update(motion_properties)
+
+    # Gateway diagnostics
+    flat.update(gateway_properties)
+
+    return flat
+
+def flatten_ditto_payload_dyn(event):
+    """
+    Dynamically flattens the Ditto structure to ensure any newly added 
+    fields (like cloud predictions) are automatically included.
+    """
+    if isinstance(event, str):
+        event = json.loads(event)
+    
+    if isinstance(event, dict) and isinstance(event.get("body"), str):
+        try:
+            event = json.loads(event["body"])
+        except Exception:
+            pass
+
+    # If the event is already flat, return it
+    if "features" not in event:
+        return event
+
+    flat = {}
+
+    # 1. Capture top-level identities and attributes
+    flat["thingId"] = event.get("thingId", "")
+    attributes = event.get("attributes", {}) or {}
+    flat.update(attributes)
+
+    # 2. Dynamically extract all properties from features
+    # This automatically picks up weather_prediction, prediction_confidence, etc.
+    features = event.get("features", {}) or {}
+    for feature_name, feature_data in features.items():
+        # Add 'properties' if they exist
+        if isinstance(feature_data, dict) and "properties" in feature_data:
+            flat.update(feature_data["properties"])
+        
+        # Add 'desiredProperties' (specifically for sensors)
+        if feature_name == "sensors" and "desiredProperties" in feature_data:
+            flat.update(feature_data["desiredProperties"])
+
+    return flat
+
 def get_cloudwatch_client():
     region = os.environ.get('AWS_REGION', 'us-east-1')
     return boto3.client('cloudwatch', region_name=region)
 
-def publish_metrics(event):
-    """Publish sensor data as CloudWatch custom metrics"""
-    device_id = str(event.get("device_id", 101))
-    cloudwatch = get_cloudwatch_client()
-    
+
+def publish_metrics(data):
+    """
+    Publish selected fields to CloudWatch custom metrics.
+    """
+
+    device_id = safe_str(data.get("device_id", "unknown"))
+
     metrics = [
         {
-            'MetricName': 'Temperature',
-            'Value': float(event.get("temperature", 0)),
-            'Unit': 'None',
-            'Dimensions': [{'Name': 'DeviceId', 'Value': device_id}]
+            "MetricName": "Temperature",
+            "Value": safe_float(data.get("temperature")),
+            "Unit": "None",
+            "Dimensions": [{"Name": "DeviceId", "Value": device_id}]
         },
         {
-            'MetricName': 'Humidity',
-            'Value': float(event.get("humidity", 0)),
-            'Unit': 'Percent',
-            'Dimensions': [{'Name': 'DeviceId', 'Value': device_id}]
+            "MetricName": "Humidity",
+            "Value": safe_float(data.get("humidity")),
+            "Unit": "Percent",
+            "Dimensions": [{"Name": "DeviceId", "Value": device_id}]
         },
         {
-            'MetricName': 'Pressure',
-            'Value': float(event.get("pressure", 0)),
-            'Unit': 'None',
-            'Dimensions': [{'Name': 'DeviceId', 'Value': device_id}]
+            "MetricName": "Pressure",
+            "Value": safe_float(data.get("pressure")),
+            "Unit": "None",
+            "Dimensions": [{"Name": "DeviceId", "Value": device_id}]
         },
         {
-            'MetricName': 'CPUTemperature',
-            'Value': float(event.get("EG5120_CPU_Temprature", 0)),
-            'Unit': 'None',
-            'Dimensions': [{'Name': 'DeviceId', 'Value': device_id}]
+            "MetricName": "CPUTemperature",
+            "Value": safe_float(data.get("EG5120_CPU_Temprature")),
+            "Unit": "None",
+            "Dimensions": [{"Name": "DeviceId", "Value": device_id}]
         },
         {
-            'MetricName': 'FreeRAM',
-            'Value': float(event.get("EG5120_RAM_free_mb", 0)),
-            'Unit': 'Megabytes',
-            'Dimensions': [{'Name': 'DeviceId', 'Value': device_id}]
+            "MetricName": "FreeRAM",
+            "Value": safe_float(data.get("EG5120_RAM_free_mb")),
+            "Unit": "Megabytes",
+            "Dimensions": [{"Name": "DeviceId", "Value": device_id}]
         },
         {
-            'MetricName': 'PredictionConfidence',
-            'Value': float(event.get("prediction_confidence", 0)),
-            'Unit': 'None',
-            'Dimensions': [{'Name': 'DeviceId', 'Value': device_id}]
+            "MetricName": "PredictionConfidence",
+            "Value": safe_float(data.get("prediction_confidence")),
+            "Unit": "None",
+            "Dimensions": [{"Name": "DeviceId", "Value": device_id}]
+        },
+        {
+            "MetricName": "SamplingRate",
+            "Value": safe_float(data.get("sampling_rate_s")),
+            "Unit": "Seconds",
+            "Dimensions": [{"Name": "DeviceId", "Value": device_id}]
         }
     ]
-    
+
     cloudwatch.put_metric_data(
-        Namespace='IoT/Sensors',
+        Namespace="IoT/Sensors",
         MetricData=metrics
     )
 
 
+
 def lambda_handler(event, context):
-    cloudwatch = boto3.client('cloudwatch')
 
-    print("Received event:", event)
+    print("Received raw event:")
+    print(json.dumps(event, indent=2))
 
-    # --- OFFLOADING MECHANISM ---
-    # Only run cloud inference if the edge hasn't already provided a prediction
-    if not event.get("weather_prediction"):
+    # 1. Safely access the nested path where the edge prediction resides
+    # Path: features -> sensors -> properties -> weather_prediction
+    
+    sensors_props = event.get("features", {}).get("sensors", {}).get("properties", {})
+    edge_prediction = sensors_props.get("weather_prediction")
+
+    # 2. UPDATED OFFLOADING MECHANISM
+    # Only run cloud inference if the edge hasn't provided a prediction
+    if not edge_prediction:
         print("Edge prediction missing. Running cloud inference...")
         try:
             start_time = time.perf_counter()
             pred, conf = run_cloud_ml_model(event)
             end_time = time.perf_counter()
 
-            event["weather_prediction"] = pred
-            event["prediction_confidence"] = conf
-            event["prediction_time"] = round(end_time - start_time, 4) # Tracking cloud inference time
+            # Update the original event object so the downstream logic sees it
+            sensors_props["weather_prediction"] = pred
+            sensors_props["prediction_confidence"] = conf
+            sensors_props["prediction_time"] = round(end_time - start_time, 4)
         except Exception as e:
             print(f"Cloud ML inference error: {e}")
     else:
-        print("Edge prediction detected. Skipping Cloud ML.")
-    # ----------------------------
+        print(f"Edge prediction detected ({edge_prediction}). Skipping Cloud ML.")
+
+    # 3. Proceed to flatten and write to databases
+    data = flatten_ditto_payload_dyn(event)
+
+    print("Flattened telemetry data:")
+    print(json.dumps(data, indent=2))
+
 
     # Publish to CloudWatch
     try:
-        publish_metrics(event)
+        publish_metrics(data)
+        print("CloudWatch metrics published")
     except Exception as e:
         print(f"CloudWatch error: {e}")
-    
+
 
     # Handle noise field (can be array or string)
-    noise_value = event.get("noise", "")
-    if isinstance(noise_value, list):
-        noise_value = noise_value[0] if noise_value else ""
+    noise_condition = normalize_noise_condition(data.get("noise_condition", ""))
+
+    point = Point(INFLUXDB_MEASUREMENT).tag("device_id", safe_str(data.get("device_id", "unknown")))
+
+    # Dynamically add all other fields
+    for key, value in data.items():
+        # Skip the identity/tag fields we already added
+        if key in ["thingId", "device_id"]:
+            continue
     
-    point = (
-        Point(INFLUXDB_MEASUREMENT)
-        # Tags (for indexing/filtering)
-        .field("device_id", str(event.get("device_id", 101)))
-        .field("GPS_status", str(event.get("GPS_status", "")))
-        .field("EG5120_CPU_status", str(event.get("EG5120_CPU_status", "")))
-        .field("weather_prediction", str(event.get("weather_prediction", "")))
-        .field("noise", float(event.get("noise",0)))
-        .field("noise_condition", str(noise_value))
-        # Location fields
-        .field("latitude", float(event.get("latitude", 0)))
-        .field("longitude", float(event.get("longitude", 0)))
-        
-        # Device health fields
-        .field("EG5120_CPU_Temprature", float(event.get("EG5120_CPU_Temprature", 0)))
-        .field("EG5120_Storage_total", str(event.get("EG5120_Storage_total", "")))
-        .field("EG5120_Storage_free", str(event.get("EG5120_Storage_free", "")))
-        .field("EG5120_RAM_total_mb", float(event.get("EG5120_RAM_total_mb", 0)))
-        .field("EG5120_RAM_free_mb", float(event.get("EG5120_RAM_free_mb", 0)))
-        
-        # Environmental sensor fields
-        .field("temperature", float(event.get("temperature", 0)))
-        .field("humidity", float(event.get("humidity", 0)))
-        .field("light", float(event.get("light", 0)))
-        .field("pressure", float(event.get("pressure", 0)))
-        .field("tof", float(event.get("tof", 0)))
-        .field("angle", float(event.get("angle", 0)))
-        
-        # Accelerometer fields
-        .field("accX", float(event.get("accX", 0)))
-        .field("accY", float(event.get("accY", 0)))
-        .field("accZ", float(event.get("accZ", 0)))
-        
-        # Vibration fields
-        .field("vibrAccX", float(event.get("vibrAccX", 0)))
-        .field("vibrAccY", float(event.get("vibrAccY", 0)))
-        .field("vibrAccZ", float(event.get("vibrAccZ", 0)))
-        
-        # ML prediction fields
-        .field("prediction_confidence", float(event.get("prediction_confidence", 0)))
-        .field("prediction_time", float(event.get("prediction_time", 0)))
-    )
-    
+        # InfluxDB fields need a specific type (float, int, str, etc.)
+        # We can use your safe functions to determine how to store the data
+        if isinstance(value, (int, float)):
+            point.field(key, float(value))
+        else:
+            point.field(key, safe_str(value))
+
     try:
         api = get_write_api()
-        api.write(bucket=INFLUXDB_BUCKET, org=INFLUXDB_ORG, record=point)
+        api.write(
+            bucket=INFLUXDB_BUCKET,
+            org=INFLUXDB_ORG,
+            record=point
+        )        
         print("Data written successfully to InfluxDB")
-        return {'statusCode': 200, 'body': json.dumps('Success')}
+        
+        return {
+            "statusCode": 200,
+            "body": json.dumps({
+                "message": "Success",
+                "device_id": data.get("device_id"),
+                "thingId": data.get("thingId"),
+                "sampling_rate_s": data.get("sampling_rate_s")
+            })
+        }
+
+
     except Exception as e:
         print(f"InfluxDB error: {e}")
-        return {'statusCode': 500, 'body': json.dumps(f'Error: {str(e)}')}
+
+        return {
+            "statusCode": 500,
+            "body": json.dumps({
+                "message": "InfluxDB write failed",
+                "error": str(e)
+            })
+        }

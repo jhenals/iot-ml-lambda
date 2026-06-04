@@ -1,42 +1,58 @@
 import joblib
-import pandas as pd
+import numpy as np
 import os
 
 # Load model once when the file is first imported
-MODEL_PATH = os.path.join(os.path.dirname(__file__), 'weather_vibe_model.pkl')
-model = joblib.load(MODEL_PATH)
-TARGET_COLS = ['Frosty', 'Crisp, Clear', 'Moody', 'Brisk, Overcast', 'Serene, Mild', 'Sun-Drenched']
+MODEL_PATH = os.path.join(os.path.dirname(__file__), 'trail_vibe_model_v2.pkl')
+model_data = joblib.load(MODEL_PATH)
+
+# ==========================================
+# Feature Engineering Functions
+# ==========================================
+
+def _apparent_temperature(T, RH):
+    """Steadman (1984) physiological feels-like index."""
+    e = (RH / 100.0) * 6.105 * np.exp((25.22 * T - 5.31) / (T + 273.16))
+    return T + (0.33 * e) - 4.00
+
+def _dew_point(T, RH):
+    """Magnus/Tetens (1930) absolute moisture content."""
+    a, b = 17.27, 237.7
+    alpha = (a * T) / (b + T) + np.log(np.clip(RH / 100.0, 1e-6, 1.0))
+    return (b * alpha) / (a - alpha)
+
+def _discomfort_index(T, RH):
+    """Thom (1959) — combined heat-humidity discomfort."""
+    return T - 0.55 * (1 - RH / 100.0) * (T - 14.5)
+
+# ==========================================
+# Inference Function
+# ==========================================
 
 def run_cloud_ml_model(event):
     """
-    Performs inference. 
-    Returns the decoded prediction string and a confidence score.
+    Performs inference using engineered features.
+    Returns the decoded prediction string and a confidence score (0–1).
     """
-    # Create DataFrame from input
-    input_data = pd.DataFrame([{
-        'temperature_2m (°C)': float(event.get('temperature', 0)),
-        'relative_humidity_2m (%)': float(event.get('humidity', 0)),
-        'surface_pressure (hPa)': float(event.get('pressure', 0))
-    }])
-    
-    # Run prediction
-    prediction_array = model.predict(input_data)[0]
+    T  = float(event.get('temperature', 0))
+    RH = float(event.get('humidity', 0))
+    P  = float(event.get('pressure', 0))
 
-    # Calculate Confidence
-    try:
-        probas = model.predict_proba(input_data)
-        active_probs = []
-        for i, is_active in enumerate(prediction_array):
-            if is_active == 1:
-                # Handle different scikit-learn return shapes
-                prob = probas[i][0][1] if isinstance(probas, list) else probas[0][i]
-                active_probs.append(prob)
-        confidence = round(sum(active_probs) / len(active_probs), 2) if active_probs else 0.0
-    except Exception:
-        confidence = 0.0
-    
-    # Decode vector to label
-    active_tags = [TARGET_COLS[i] for i, is_active in enumerate(prediction_array) if is_active == 1]
-    prediction_str = ", ".join(active_tags) if active_tags else "Unknown"
-    
+    # Engineer features (order must match training: [T, RH, P, AT, DP, DI])
+    AT = _apparent_temperature(T, RH)
+    DP = _dew_point(T, RH)
+    DI = _discomfort_index(T, RH)
+    X  = np.array([[T, RH, P, AT, DP, DI]])
+
+    # Extract model and label names from the loaded dictionary
+    rf_model   = model_data["model"]
+    vibe_names = model_data["vibe_names"]
+
+    # Predict class index and confidence
+    pred_idx     = rf_model.predict(X)[0]
+    probabilities = rf_model.predict_proba(X)[0]
+    confidence   = round(float(probabilities[pred_idx]), 2)
+
+    prediction_str = vibe_names[pred_idx]
+
     return prediction_str, confidence
