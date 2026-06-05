@@ -8,7 +8,7 @@ COPY requirements.txt ${LAMBDA_TASK_ROOT}
 RUN pip install --no-cache-dir -r requirements.txt --target "${LAMBDA_TASK_ROOT}"
 
 # 4. Copy your application code
-COPY lambda_function.py weather_ml.py weather_vibe_model.pkl ${LAMBDA_TASK_ROOT}/
+COPY lambda_function.py weather_ml.py trail_vibe_model_v2.pkl ${LAMBDA_TASK_ROOT}/
 
 # 5. Set the handler
 CMD [ "lambda_function.lambda_handler" ]

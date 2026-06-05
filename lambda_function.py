@@ -272,7 +272,7 @@ def lambda_handler(event, context):
         print(f"Edge prediction detected ({edge_prediction}). Skipping Cloud ML.")
 
     # 3. Proceed to flatten and write to databases
-    data = flatten_ditto_payload_dyn(event)
+    data = flatten_ditto_payload(event)
 
     print("Flattened telemetry data:")
     print(json.dumps(data, indent=2))
